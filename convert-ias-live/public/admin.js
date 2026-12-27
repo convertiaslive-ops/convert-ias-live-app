@@ -1,0 +1,316 @@
+'use strict';
+const app = document.getElementById('app');
+let net = null, authed = null, loginErr = '', bank = null, live = null, watching = null, rep = null, draft = null, openQ = null, saveState = '', saveT = null, busy = false;
+let studs = null, stud = null, sortS = 'lastSeen', findU = '', onlyBad = false, bulk = {}, pdf = null, dash = false;
+let imp = null, quick = { count: 4, correct: null, time: 60 }, showQuick = false, showSettings = false, tab = 'q', findS = '', confirmKey = null, confirmT = null, newErr = '';
+const route = () => location.hash.replace(/^#\/?/, '').split('/');
+
+fetch('/api/me').then((r) => { authed = r.ok; if (authed) start(); render(); }).catch(() => { loginErr = 'Could not reach the portal. Reload the page.'; authed = false; render(); });
+function start() {
+  net = connect('admin', {
+    up() { if (watching) net.call('watch', { id: watching }).catch(() => {}); render(); },
+    down() { render(); fetch('/api/me').then((r) => { if (r.status === 401) location.reload(); }).catch(() => {}); },
+    msg(m) {
+      if (m.t === 'bank') bank = m;
+      if (m.t === 'live' && m.id === watching) { live = m; clock.set(m.round); }
+      render();
+    },
+  });
+}
+const act = async (op, m) => { try { return await net.call(op, m); } catch (e) { toast(e.message, true); return undefined; } };
+const L = (op, m) => act(op, { id: live.id, ...m });
+// Destructive buttons ask for a second press instead of opening a dialog.
+const sure = (key, label, ask, fn, cls) => h('button', { class: 'btn ' + (cls || '') + (confirmKey === key ? ' danger' : ''), onclick: () => {
+  if (confirmKey === key) { confirmKey = null; fn(); } else { confirmKey = key; clearTimeout(confirmT); confirmT = setTimeout(() => { confirmKey = null; render(); }, 4000); }
+  render();
+} }, confirmKey === key ? ask : label);
+const copy = async (t, msg) => { try { await navigator.clipboard.writeText(t); toast(msg); } catch { prompt('Copy this:', t); } };
+const link = (c) => location.origin + '/c/' + c;
+const secs = (t) => (!t ? 'No limit' : t < 60 || t % 60 ? t + ' s' : t / 60 + ' min');
+const ready = (q) => q.correct !== null && q.options.every((o) => o.trim()) && !!(q.text.trim() || q.image);
+const missing = (q) => [!(q.text.trim() || q.image) && 'question', !q.options.every((o) => o.trim()) && 'options', q.correct === null && 'correct answer'].filter(Boolean).join(', ');
+
+addEventListener('hashchange', () => { if (saveT) saveDraft(); openQ = null; imp = null; rep = null; studs = null; stud = null; onlyBad = false; bulk = {}; pdf = null; confirmKey = null; scrollTo(0, 0); render(); });
+
+function render() {
+  if (authed === null) return;
+  if (!authed) return draw(app, h('main', { class: 'card' }, LOGO(), h('h1', {}, 'Admin sign in'), h('form', { onsubmit: login }, h('label', {}, 'Password', h('input', { type: 'password', name: 'password', required: true, autocomplete: 'current-password', autofocus: true })), loginErr && h('p', { class: 'warn', role: 'alert' }, loginErr), h('button', { class: 'btn main', disabled: busy }, 'Sign in')), h('p', { class: 'small' }, h('a', { href: '/' }, 'I am a student'))));
+  if (!bank) return draw(app, h('main', { class: 'card' }, h('p', {}, 'Loading…')));
+  const [a, id] = route();
+  if (a !== 'class') { watching = null; live = null; }
+  if (a !== 'test') draft = null;
+  const page = { class: () => classPage(id), test: () => testPage(id), tests: testsPage, results: () => resultsPage(id), students: studentsPage, student: () => studentPage(id), settings: settingsPage }[a] || classesPage;
+  const tab = (k, t, on) => h('a', { href: '#/' + k, class: on.includes(a) ? 'on' : '' }, t);
+  draw(app, h('div', { class: 'adm' }, h('header', { class: 'side' }, brand('#/'), h('nav', { 'aria-label': 'Admin' }, tab('', 'Classes', ['', 'class', 'results']), tab('tests', 'Tests', ['tests', 'test']), tab('students', 'Students', ['students', 'student']), tab('settings', 'Settings', ['settings'])),
+    h('div', { class: 'sidef' }, !net.up && h('span', { class: 'off', role: 'status' }, 'Reconnecting…'), h('button', { class: 'btn plainb', onclick: async () => { await fetch('/api/logout', { method: 'POST' }); location.reload(); } }, 'Sign out'))), page()));
+}
+async function login(e) {
+  e.preventDefault(); busy = true; render();
+  try {
+    const r = await fetch('/api/login', { method: 'POST', body: JSON.stringify({ password: new FormData(e.target).get('password') }) }), b = await r.json();
+    if (r.ok) { authed = true; start(); } else loginErr = b.error;
+  } catch { loginErr = 'Could not reach the portal. Check your connection.'; }
+  busy = false; render();
+}
+
+/* ---------- classes ---------- */
+function videoFields(v) {
+  return [h('label', {}, 'Class video link', h('input', { name: 'url', value: v.url, placeholder: 'https://youtube.com/live/…', onchange: () => {}, oninput: (e) => { if (/youtu\.?be/i.test(e.target.value)) e.target.form.elements.embed.checked = true; }, inputmode: 'url', autocomplete: 'off' })),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'embed', checked: v.embed }), h('span', {}, 'Show the video inside the page', h('span', { class: 'small' }, ' Works with YouTube Live and Jitsi. If students see “Video unavailable”, untick this and the video opens in its own window beside the test. Google Meet and Zoom always do.')))];
+}
+const localIn = (t) => (t ? new Date(t - new Date(t).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '');
+const startField = (v) => h('label', {}, 'Starts at ', h('span', { class: 'small' }, '(optional, students see it on their home page)'), h('input', { type: 'datetime-local', name: 'startsAt', value: localIn(v) }));
+const stamp = (v) => (v ? new Date(v).getTime() : null);
+function setup() {
+  const steps = [[!!(bank.conf.clientId || bank.conf.envClientId), 'Turn on Google sign-in', 'Until then students get in with any name and email.', '#/settings'], [bank.sets.some((x) => !/^Sample test/.test(x.title) && x.count), 'Upload your first test', 'Drop in a PDF and the questions are read for you.', '#/tests'], [bank.sessions.length > 0, 'Create your first class', 'You get one link to send to students.', '']];
+  if (steps.every((x) => x[0])) return null;
+  return h('section', { class: 'steps', key: 'steps' }, h('h2', {}, 'Finish setting up'), h('ol', {}, steps.map(([ok, t, d, href], i) => h('li', { class: ok ? 'ok' : '' }, h('span', { class: 'bub' + (ok ? ' fill ok' : '') }, ok ? '✓' : i + 1), h('div', { class: 'grow' }, h('b', {}, t), h('span', { class: 'small' }, d)), !ok && href && h('a', { class: 'btn', href }, 'Do this')))));
+}
+function classesPage() {
+  const go = async (e) => {
+    e.preventDefault(); const f = new FormData(e.target); newErr = '';
+    try { const r = await net.call('createSession', { title: f.get('title'), setId: f.get('setId'), url: f.get('url'), embed: !!f.get('embed'), startsAt: stamp(f.get('startsAt')) }); location.hash = '#/class/' + r.id; } catch (x) { newErr = x.message; render(); }
+  };
+  const open = bank.sessions.filter((s) => !s.ended), past = bank.sessions.filter((s) => s.ended);
+  const info = (s) => [s.startsAt && !s.ended ? 'Starts ' + when(s.startsAt) : when(s.createdAt), s.students + (s.students === 1 ? ' student' : ' students'), s.asked + (s.asked === 1 ? ' question asked' : ' questions asked')].join(', ');
+  return h('main', { class: 'page two', key: 'classes' },
+    h('div', { class: 'stack' }, h('h1', {}, 'Classes'), setup(),
+      h('section', {}, h('h2', {}, 'Open'), !open.length && h('p', { class: 'empty' }, 'No open classes. Create one and it appears on every student’s home page.'),
+        open.map((s) => h('div', { class: 'opencard', key: s.id }, h('div', { class: 'grow' }, h('h2', {}, s.title), h('p', { class: 'small' }, info(s))), h('button', { class: 'btn', onclick: () => copy(link(s.code), 'Student link copied') }, 'Copy link'), h('a', { class: 'btn main', href: '#/class/' + s.id }, 'Open control room')))),
+      past.length > 0 && h('section', {}, h('h2', {}, 'Past classes'), h('ul', { class: 'list' }, past.map((s) => h('li', { key: s.id }, h('div', { class: 'grow' }, h('a', { class: 'ttl', href: '#/results/' + s.id }, s.title), h('span', { class: 'small' }, info(s))), h('a', { class: 'btn', href: '#/results/' + s.id }, 'Results'), h('a', { class: 'btn', href: '#/class/' + s.id }, 'Open'), sure('ds' + s.id, 'Delete', 'Delete with all results?', () => act('deleteSession', { id: s.id }), 'plainb')))))),
+    h('section', { class: 'panel' }, h('h2', {}, 'New class'), h('form', { onsubmit: go },
+      h('label', {}, 'Class name', h('input', { name: 'title', required: true, maxlength: 200, placeholder: 'Polity: Fundamental Rights' })),
+      h('label', {}, 'Test to use', h('select', { name: 'setId' }, bank.sets.map((s) => h('option', { value: s.id }, s.title + ' (' + s.count + ')')), h('option', { value: '' }, 'None, I will send quick questions'))),
+      startField(null), videoFields({ url: '', embed: false }), newErr && h('p', { class: 'warn', role: 'alert' }, newErr), h('button', { class: 'btn main' }, 'Create class'))));
+}
+
+/* ---------- live control room ---------- */
+const NEXT = { close: 'Stop answers now', reveal: 'Show the answer', solution: 'Show the solution', board: 'Show leaderboard', key: 'Mark the correct option above' };
+function classPage(id) {
+  if (watching !== id) { watching = id; live = null; act('watch', { id }).then((r) => { if (r === undefined) location.hash = '#/'; }); }
+  if (!live) return h('main', { class: 'page' }, h('p', {}, 'Loading class…'));
+  const s = live, r = s.round, on = s.students.filter((x) => x.online).length, running = r && (r.status === 'open' || r.status === 'paused');
+  const n = s.next, primary = !n ? null : n.op === 'launch' ? 'Send question ' + n.n + ' (' + secs(n.time) + ')' : NEXT[n.op];
+  return h('main', { class: 'live tab-' + tab, key: 'live' },
+    h('div', { class: 'lhead' }, h('div', { class: 'grow' }, h('h1', {}, s.title), h('span', { class: 'small' }, 'Class code ', h('b', { class: 'code' }, s.code))),
+      h('button', { class: 'btn', onclick: () => copy(link(s.code), 'Student link copied') }, 'Copy student link'),
+      s.video.url && !s.ended && h('a', { class: 'btn', href: s.video.url, target: '_blank', rel: 'noopener' }, 'Open video'),
+      h('a', { class: 'btn', href: '/present/' + s.id, target: 'mcq_present' }, 'Open class screen'),
+      h('button', { class: 'btn', 'aria-expanded': String(showSettings), onclick: () => { showSettings = !showSettings; render(); } }, 'Settings'),
+      s.ended ? h('button', { class: 'btn', onclick: () => L('reopen') }, 'Reopen class') : sure('end', 'End class', 'End for everyone?', () => L('end'))),
+    showSettings && settings(s),
+    s.ended && h('p', { class: 'note' }, 'This class has ended. Students can see their result and go through the questions. ', h('a', { href: '#/results/' + s.id }, 'See results')),
+    h('div', { class: 'tabs' }, [['q', 'Now'], ['list', 'Questions'], ['st', 'Students (' + on + ')' + (s.doubts.length ? ', ' + s.doubts.length + (s.doubts.length === 1 ? ' doubt' : ' doubts') : '')]].map(([k, t]) => h('button', { class: tab === k ? 'on' : '', onclick: () => { tab = k; render(); } }, t))),
+    h('div', { class: 'cols3' },
+      h('section', { class: 'colq' }, h('div', { class: 'chead' }, h('h2', {}, 'Questions'), s.setId && h('a', { href: '#/test/' + s.setId, class: 'small' }, 'Edit')),
+        !s.queue.length && h('p', { class: 'empty' }, 'No questions in this test. Add some in the question bank, or send a quick question.'),
+        h('ol', { class: 'queue' }, s.queue.map((q, i) => h('li', { key: q.id, class: (r && r.qid === q.id ? 'cur ' : '') + (n && n.qid === q.id ? 'nxt ' : '') + (q.asked ? 'done' : '') },
+          h('span', { class: 'bub' }, i + 1), h('div', { class: 'grow' }, rich(q.text || (q.image ? 'Picture question' : 'Empty question'), 'clamp'), h('span', { class: 'small' }, !q.ready ? 'Not ready yet' : q.pct != null ? q.pct + '% got it right' : q.asked ? 'Asked' : secs(q.time))),
+          !s.ended && q.ready && !running && (q.asked ? sure('again' + q.id, 'Ask again', 'Replace answers?', () => L('launch', { qid: q.id })) : h('button', { class: 'btn', onclick: () => { tab = 'q'; L('launch', { qid: q.id }); } }, 'Send')))))),
+      h('section', { class: 'colm' },
+        !s.ended && h('div', { class: 'controls remote' },
+          primary ? h('button', { class: 'btn main big', disabled: n.op === 'key', onclick: () => L('advance', { expect: n.op, qid: n.qid }) }, primary) : h('p', { class: 'small' }, s.queue.length ? 'All questions have been asked.' : 'Send a quick question to begin.'),
+          running && h('div', { class: 'rowb' }, h('button', { class: 'btn', onclick: () => L(r.status === 'paused' ? 'resume' : 'pause') }, r.status === 'paused' ? 'Resume' : 'Pause'), r.remaining != null && [-10, 10, 30, 60].map((x) => h('button', { class: 'btn', onclick: () => L('addTime', { sec: x }) }, (x > 0 ? '+' : '−') + Math.abs(x) + ' s'))),
+          r && r.status === 'closed' && h('div', { class: 'rowb' }, h('button', { class: 'btn', onclick: () => L('addTime', { sec: 15 }) }, 'Give 15 s more'), h('button', { class: 'btn', onclick: () => L('addTime', { sec: 30 }) }, 'Give 30 s more')),
+          r && r.status === 'revealed' && h('div', { class: 'rowb' }, (r.solution || r.solutionImage) && h('button', { class: 'btn', onclick: () => L('solution', { on: !r.showSolution }) }, r.showSolution ? 'Hide solution' : 'Show solution'), h('button', { class: 'btn', onclick: () => L('board', { on: s.view !== 'board' }) }, s.view === 'board' ? 'Back to question' : 'Show leaderboard'))),
+        r && s.view !== 'lobby' ? nowCard(s, r, on) : h('div', { class: 'now idle' }, h('h2', {}, on ? on + (on === 1 ? ' student is' : ' students are') + ' in the class' : 'Waiting for students'), h('p', {}, 'Send the student link to your class. Show the class screen in your video so everyone sees the question. Then send the first question.')),
+        !s.ended && h('div', { class: 'controls' },
+          h('div', { class: 'nexttime' }, h('span', {}, 'Time for the next question'), h('div', { class: 'rowb seg' }, [[null, 'As set'], [15], [30], [45], [60], [90], [120], [180], [0]].map(([v, t]) => h('button', { class: 'btn' + (s.nextTime === v ? ' on' : ''), 'aria-pressed': String(s.nextTime === v), onclick: () => L('nextTime', { sec: v }) }, t || secs(v))),
+            h('input', { type: 'number', min: 1, max: 3600, 'aria-label': 'Custom seconds', placeholder: 'Other', onchange: (e) => { if (e.target.value) L('nextTime', { sec: Number(e.target.value) }); e.target.value = ''; } }))),
+          h('button', { class: 'btn plainb', 'aria-expanded': String(showQuick), onclick: () => { showQuick = !showQuick; render(); } }, showQuick ? 'Hide quick question' : 'Send a quick question'),
+          showQuick && quickForm(running))),
+      h('section', { class: 'cols' }, s.doubts.length > 0 && h('div', { class: 'doubts' }, h('h2', {}, 'Doubts (' + s.doubts.length + ')'), h('ul', {}, s.doubts.map((d) => h('li', { key: d.id }, h('b', {}, d.name), rich(d.text), h('div', { class: 'rowb' }, h('button', { class: 'btn' + (s.shownDoubt === d.id ? ' on' : ''), onclick: () => L('doubtShow', { doubt: s.shownDoubt === d.id ? null : d.id }) }, s.shownDoubt === d.id ? 'Hide from class screen' : 'Show on class screen'), h('button', { class: 'btn', onclick: () => L('doubtDone', { doubt: d.id }) }, 'Done')))))), h('div', { class: 'chead' }, h('h2', {}, 'Students'), h('span', { class: 'small' }, on + ' online of ' + s.students.length)),
+        s.students.length > 12 && h('input', { type: 'search', placeholder: 'Find a student', 'aria-label': 'Find a student', oninput: (e) => { findS = e.target.value.toLowerCase(); render(); } }),
+        h('ul', { class: 'studs' }, s.students.filter((x) => !findS || (x.name + ' ' + x.roll).toLowerCase().includes(findS)).map((x) => {
+          const a = x.answer, rev = r && r.correct != null;
+          return h('li', { key: x.id, class: x.online ? '' : 'gone' }, h('span', { class: 'bub' + (a ? ' fill' + (rev ? (a.choice === r.correct ? ' ok' : ' no') : '') : '') }, a ? LET[a.choice] : ''), h('div', { class: 'grow' }, h('span', {}, x.name), h('span', { class: 'small' }, [x.roll, !x.online && 'offline', a && (a.ms / 1000).toFixed(1) + ' s'].filter(Boolean).join(', '))), h('b', { title: 'Score' }, x.score), sure('k' + x.id, 'Remove', 'Remove?', () => L('kick', { student: x.id }), 'plainb'));
+        })))));
+}
+function nowCard(s, r, on) {
+  const tot = r.counts.reduce((a, b) => a + b, 0), pickKey = r.correct == null;
+  const label = { open: 'Answering', paused: 'Paused', closed: 'Answers stopped, key hidden', revealed: 'Answer shown' }[r.status];
+  return h('div', { class: 'now', key: r.id }, h('div', { class: 'qhead' }, h('span', { class: 'qn' }, 'Question ' + r.n), h('span', { class: 'state s-' + r.status }, s.view === 'board' ? 'Leaderboard on screen' : label), r.q.subject && h('span', { class: 'marks' }, r.q.subject), h('span', { class: 'ans' }, h('b', {}, tot), ' of ' + on + ' answered'), ring()),
+    rich(r.q.text, 'qtext'), pic(r.q.image),
+    pickKey && h('p', { class: 'warn' }, 'Tap the correct option so answers can be marked.'),
+    h('div', { class: 'opts bars' }, r.q.options.map((o, i) => { const p = tot ? Math.round((r.counts[i] / tot) * 100) : 0; return h(pickKey ? 'button' : 'div', { class: 'opt' + (r.correct === i ? ' right' : ''), style: '--p:' + p + '%', onclick: pickKey ? () => L('key', { correct: i }) : null }, h('span', { class: 'bub' }, LET[i]), rich(o, 'otext'), h('span', { class: 'share' }, r.counts[i] + ' (' + p + '%)')); })),
+    !pickKey && h('p', { class: 'small keyline' }, 'Only you can see the green mark until you show the answer. ', h('span', {}, 'Wrong key? Change it to '), r.q.options.map((_, i) => i !== r.correct && h('button', { class: 'linkb', onclick: () => L('key', { correct: i }) }, LET[i]))),
+    (r.solution || r.solutionImage) && h('details', { class: 'mysol' }, h('summary', {}, r.showSolution ? 'Solution (students can see it)' : 'Solution (only you can see it)'), rich(r.solution), pic(r.solutionImage)));
+}
+function quickForm(running) {
+  return h('div', { class: 'quick' }, h('p', { class: 'small' }, 'For a question you are showing on your slides or whiteboard. Students get only the option buttons.'),
+    h('label', {}, 'Question text (optional)', h('textarea', { rows: 2, value: quick.text || '', oninput: (e) => { quick.text = e.target.value; } })),
+    h('label', {}, 'Subject', h('select', { value: quick.subject || '', onchange: (e) => { quick.subject = e.target.value; } }, h('option', { value: '' }, 'Not set'), bank.conf.subjects.map((x) => h('option', { value: x }, x)))),
+    h('div', { class: 'rowb' }, h('span', {}, 'Options'), [2, 3, 4, 5, 6].map((n) => h('button', { class: 'btn' + (quick.count === n ? ' on' : ''), onclick: () => { quick.count = n; if (quick.correct >= n) quick.correct = null; render(); } }, n))),
+    h('div', { class: 'rowb' }, h('span', {}, 'Correct'), Array.from({ length: quick.count }, (_, i) => h('button', { class: 'bub' + (quick.correct === i ? ' fill' : ''), 'aria-pressed': String(quick.correct === i), onclick: () => { quick.correct = quick.correct === i ? null : i; render(); } }, LET[i])), h('span', { class: 'small' }, 'or mark it later')),
+    h('div', { class: 'rowb' }, h('span', {}, 'Time'), [15, 30, 60, 120, 0].map((n) => h('button', { class: 'btn' + (quick.time === n ? ' on' : ''), onclick: () => { quick.time = n; render(); } }, secs(n)))),
+    h('button', { class: 'btn main', disabled: running, onclick: async () => { const r = await L('launch', { quick: { ...quick, marks: bank.conf.defaults.marks, neg: bank.conf.defaults.neg } }); if (r !== undefined) { quick = { ...quick, correct: null, text: '' }; showQuick = false; render(); } } }, running ? 'Stop the current question first' : 'Send quick question'));
+}
+function settings(s) {
+  const t = (k, label, sub) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: s.settings[k], onchange: (e) => L('updateSession', { settings: { [k]: e.target.checked } }) }), h('span', {}, label, h('span', { class: 'small' }, ' ' + sub)));
+  return h('div', { class: 'panel settings', key: 'set' }, h('div', {}, t('autoReveal', 'Show the answer as soon as time is up', 'Otherwise you press a button to show it.'), t('autoClose', 'Stop when every online student has answered', 'Saves waiting for the timer.'), t('allowChange', 'Students can change their answer', 'Until time runs out.'), t('doubts', 'Students can send doubts', 'Only you see them.'), t('listed', 'Show on every student’s home page', 'Turn off to let in only those with the link.'), t('locked', 'Close entry', 'No new students can join.'), s.removed.length > 0 && h('div', {}, h('p', {}, 'Removed from this class'), s.removed.map((x) => h('div', { class: 'rowb', key: x.id }, h('span', {}, x.name), h('button', { class: 'btn plainb', onclick: () => L('unkick', { student: x.id }) }, 'Let back in'))))),
+    h('form', { onsubmit: async (e) => { e.preventDefault(); const f = new FormData(e.target); if ((await L('updateSession', { title: f.get('title'), setId: f.get('setId'), url: f.get('url'), embed: !!f.get('embed'), startsAt: stamp(f.get('startsAt')) })) !== undefined) toast('Class updated'); } },
+      h('label', {}, 'Class name', h('input', { name: 'title', required: true, value: s.title })), h('label', {}, 'Test', h('select', { name: 'setId', value: s.setId || '' }, !s.setId && h('option', { value: '' }, 'None'), bank.sets.map((x) => h('option', { value: x.id }, x.title)))), startField(s.startsAt), videoFields(s.video), h('button', { class: 'btn' }, 'Save')));
+}
+
+/* ---------- question bank ---------- */
+async function readPapers(files) {
+  files = [...files].filter((f) => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
+  if (!files.length) return toast('Choose a PDF file.', true);
+  const def = { ...bank.conf.defaults, subjects: bank.conf.subjects };
+  pdf = { msg: 'Opening ' + files[0].name }; render();
+  try {
+    const got = [];
+    for (const f of files.slice(0, 4)) { const r = await readPdf(f, (p, n) => { pdf = { msg: 'Reading page ' + p + ' of ' + n + ' in ' + f.name, pct: Math.round((p / n) * 100) }; render(); }); got.push({ f, ...r, ...parsePaper(r.lines, def) }); }
+    got.sort((a, b) => b.questions.filter((q) => q.options.length === 4).length - a.questions.filter((q) => q.options.length === 4).length); // the paper has the most questions; any other file is its answers
+    const main = got[0];
+    if (!main.questions.length) throw new Error('No questions were found. The paper needs numbered questions (1. or Q.1) with options marked (a), (b), (c), (d).');
+    for (const g of got.slice(1)) mergeAnswers(main.questions, g.lines, def);
+    if (main.garbled) toast('Some letters in this PDF came out garbled. Check the questions carefully.', true);
+    const qs = main.questions.map(({ num, ...q }) => q);
+    if (main.missing.length) { const at = main.questions.findIndex((q) => q.num > main.missing[0]); const near = qs[Math.max(0, at < 0 ? qs.length - 1 : at)]; if (!near.check) near.check = 'Question ' + main.missing.slice(0, 12).join(', ') + ' could not be read. Add ' + (main.missing.length > 1 ? 'them' : 'it') + ' by hand, or paste the text.'; }
+    pdf = { msg: 'Saving ' + qs.length + ' questions' }; render();
+    const r = await net.call('saveSet', { set: { title: main.f.name.replace(/\.pdf$/i, '').replace(/[_]+/g, ' ').slice(0, 150), questions: qs } });
+    pdf = null; location.hash = '#/test/' + r.id;
+    toast(qs.length + ' questions saved');
+  } catch (e) { pdf = { err: e.message || 'This PDF could not be read.' }; render(); }
+}
+async function addAnswers(files) {
+  const f = files[0]; if (!f || !draft) return;
+  try {
+    const def = { ...bank.conf.defaults, subjects: bank.conf.subjects }, { lines } = await readPdf(f), qs = draft.questions.map((q, i) => ({ q, num: i + 1, options: q.options, correct: q.correct, solution: q.solution, subject: q.subject }));
+    const n = mergeAnswers(qs, lines, def);
+    for (const x of qs) { x.q.correct = x.correct; x.q.solution = x.solution; x.q.subject = x.subject; }
+    touch(); toast(n ? n + ' answers added. Question 1 in the test was matched to answer 1 in the PDF, and so on.' : 'No answers were found in that PDF.', !n);
+  } catch (e) { toast(e.message, true); }
+}
+const dropZone = () => h('label', { class: 'drop' + (dash ? ' over' : ''), key: 'drop', ondragover: (e) => { e.preventDefault(); if (!dash) { dash = true; render(); } }, ondragleave: () => { dash = false; render(); }, ondrop: (e) => { e.preventDefault(); dash = false; readPapers(e.dataTransfer.files); } },
+  h('input', { type: 'file', accept: '.pdf,application/pdf', multiple: true, class: 'hide', disabled: !!(pdf && pdf.msg), onchange: (e) => { const f = [...e.target.files]; e.target.value = ''; readPapers(f); } }),
+  pdf && pdf.msg ? [h('b', { role: 'status' }, pdf.msg), h('div', { class: 'meter' }, h('i', { style: 'width:' + (pdf.pct || 5) + '%' }))] : [h('b', {}, 'Drop your test PDF here, or click to choose'), h('span', { class: 'small' }, 'Questions, options, answers and explanations are read and saved for you. If the answers are in a second PDF, choose both files together.'), pdf && pdf.err && h('span', { class: 'warn', role: 'alert' }, pdf.err)]);
+function testsPage() {
+  return h('main', { class: 'page', key: 'tests' }, h('div', { class: 'chead' }, h('h1', {}, 'Tests'), h('button', { class: 'btn', onclick: async () => { const r = await act('saveSet', { set: { title: 'New test', questions: [] } }); if (r) location.hash = '#/test/' + r.id; } }, 'Start an empty test')), dropZone(),
+    !bank.sets.length && h('p', { class: 'empty' }, 'No tests yet.'),
+    h('ul', { class: 'list' }, bank.sets.map((s) => h('li', { key: s.id }, h('div', { class: 'grow' }, h('a', { class: 'ttl', href: '#/test/' + s.id }, s.title), h('span', { class: 'small' }, s.count + (s.count === 1 ? ' question' : ' questions') + ', changed ' + day(s.updatedAt))), s.count > 0 && h('span', { class: 'tag ' + (s.bad ? 'amb' : 'good') }, s.bad ? s.bad + ' to check' : 'Ready'), h('a', { class: 'btn', href: '#/test/' + s.id }, 'Open'), h('button', { class: 'btn plainb', onclick: () => act('copySet', { id: s.id }) }, 'Duplicate'), sure('dt' + s.id, 'Delete', 'Delete for good?', () => act('deleteSet', { id: s.id }), 'plainb')))));
+}
+const touch = () => { saveState = 'Saving…'; clearTimeout(saveT); saveT = setTimeout(saveDraft, 600); render(); };
+async function saveDraft() {
+  clearTimeout(saveT); saveT = null;
+  const d = draft; if (!d) return;
+  try { await net.call('saveSet', { set: d }); if (!saveT) saveState = 'All changes saved'; }
+  catch (e) { saveState = 'Not saved. Trying again…'; if (draft === d) saveT = setTimeout(saveDraft, 2500); }
+  render();
+}
+addEventListener('beforeunload', (e) => { if (saveT) { e.preventDefault(); } });
+const blank = () => { const l = draft.questions[draft.questions.length - 1]; return { id: 'q' + Math.random().toString(36).slice(2, 12), subject: l ? l.subject : '', check: '', text: '', image: '', options: ['', '', '', ''], correct: null, solution: '', solutionImage: '', time: l ? l.time : bank.conf.defaults.time, marks: l ? l.marks : bank.conf.defaults.marks, neg: l ? l.neg : bank.conf.defaults.neg }; };
+async function upload(file, q, k) {
+  if (!file) return;
+  try {
+    const bmp = await createImageBitmap(file), z = Math.min(1, 1600 / Math.max(bmp.width, bmp.height)), c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(bmp.width * z)); c.height = Math.max(1, Math.round(bmp.height * z));
+    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(bmp, 0, 0, c.width, c.height);
+    const blob = await new Promise((r) => c.toBlob(r, 'image/webp', 0.9));
+    const r = await fetch('/api/image', { method: 'POST', body: blob }), b = await r.json();
+    if (!r.ok) throw new Error(b.error);
+    q[k] = b.url; touch();
+  } catch (e) { toast(e.message && !/decod|source image/i.test(e.message) ? e.message : 'That picture could not be read. Use a PNG or JPG.', true); }
+}
+const pasteImg = (q, k) => (e) => { const f = [...(e.clipboardData ? e.clipboardData.files : [])].find((x) => x.type.startsWith('image/')); if (f) { e.preventDefault(); upload(f, q, k); } };
+const picField = (q, k, label) => h('div', { class: 'rowb' }, q[k] && h('img', { class: 'thumb', src: q[k], alt: 'Added picture' }), h('label', { class: 'btn' }, q[k] ? 'Change picture' : label, h('input', { type: 'file', accept: 'image/*', class: 'hide', onchange: (e) => { upload(e.target.files[0], q, k); e.target.value = ''; } })), q[k] && h('button', { class: 'btn', onclick: () => { q[k] = ''; touch(); } }, 'Remove picture'));
+
+const nSelect = (v, first, fn, props) => h('select', { ...props, value: v || '', onchange: (e) => fn(e.target.value) }, h('option', { value: '' }, first), v && !bank.conf.subjects.includes(v) && h('option', { value: v }, v), bank.conf.subjects.map((x) => h('option', { value: x }, x)));
+let loadingSet = null;
+function testPage(id) {
+  if (!draft || draft.id !== id) {
+    if (loadingSet !== id) { loadingSet = id; net.call('getSet', { id }).then((s) => { if (route()[1] === id) { draft = s; saveState = ''; } }).catch((e) => { toast(e.message, true); location.hash = '#/tests'; }).finally(() => { loadingSet = null; render(); }); }
+    return h('main', { class: 'page', key: 'tl' }, h('p', { class: 'small' }, 'Loading test…'));
+  }
+  const Q = draft.questions, move = (i, d) => { const [q] = Q.splice(i, 1); Q.splice(i + d, 0, q); touch(); }, bad = Q.filter((q) => !ready(q) || q.check), noAns = Q.filter((q) => q.correct === null).length, noSub = Q.filter((q) => !q.subject).length;
+  if (!bad.length) onlyBad = false;
+  const apply = () => { for (const q of Q) { if (bulk.subject) q.subject = bulk.subject; for (const k of ['time', 'marks', 'neg']) if (bulk[k] !== undefined && bulk[k] !== '') q[k] = Number(bulk[k]); } toast('Applied to all ' + Q.length + ' questions'); bulk = {}; touch(); };
+  const nb = (k, label) => h('label', {}, label, h('input', { type: 'number', min: 0, step: 'any', placeholder: 'No change', value: bulk[k] === undefined ? '' : bulk[k], oninput: (e) => { bulk[k] = e.target.value; render(); } }));
+  return h('main', { class: 'page', key: 't' + id }, h('p', { class: 'small' }, h('a', { href: '#/tests' }, 'All tests')),
+    h('div', { class: 'chead' }, h('input', { class: 'title', 'aria-label': 'Test name', value: draft.title, oninput: (e) => { draft.title = e.target.value; touch(); } }), h('span', { class: 'small', role: 'status' }, saveState)),
+    Q.length > 0 && h('div', { class: 'sumline' }, h('span', { class: 'tag ' + (bad.length ? 'amb' : 'good') }, bad.length ? bad.length + ' of ' + Q.length + ' to check' : 'All ' + Q.length + ' questions ready'), noSub > 0 && h('span', { class: 'small' }, noSub + ' have no subject, so they will show as “Other” in student analysis.'), bad.length > 0 && h('button', { class: 'btn' + (onlyBad ? ' on' : ''), 'aria-pressed': String(onlyBad), onclick: () => { onlyBad = !onlyBad; render(); } }, onlyBad ? 'Show all' : 'Show only these')),
+    noAns > 0 && h('div', { class: 'note rowb' }, h('span', { class: 'grow' }, noAns + (noAns === 1 ? ' question has' : ' questions have') + ' no answer marked. If you have the answers in a PDF, add it here.'), h('label', { class: 'btn' }, 'Add answers PDF', h('input', { type: 'file', accept: '.pdf', class: 'hide', onchange: (e) => { const f = [...e.target.files]; e.target.value = ''; addAnswers(f); } }))),
+    Q.length > 1 && h('details', { class: 'panel bulk' }, h('summary', {}, 'Change all questions at once'), h('div', { class: 'bulkg' }, h('label', {}, 'Subject', nSelect(bulk.subject, 'No change', (v) => { bulk.subject = v; render(); })), nb('time', 'Seconds'), nb('marks', 'Marks if right'), nb('neg', 'Marks cut if wrong'), h('button', { class: 'btn main', disabled: !Object.values(bulk).some((v) => v !== '' && v !== undefined), onclick: apply }, 'Apply to all'))),
+    !Q.length && !imp && h('p', { class: 'empty' }, 'No questions yet. Add one, or paste many at once.'),
+    h('ol', { class: 'edit' }, Q.map((q, i) => (onlyBad && ready(q) && !q.check && openQ !== q.id ? null : h('li', { key: q.id, class: openQ === q.id ? 'open' : '' },
+      h('div', { class: 'erow' }, h('button', { class: 'eopen', 'aria-expanded': String(openQ === q.id), onclick: () => { openQ = openQ === q.id ? null : q.id; render(); } }, h('span', { class: 'bub' }, i + 1), h('span', { class: 'grow' }, rich(q.text || (q.image ? 'Picture question' : 'New question'), 'clamp'), h('span', { class: 'small' }, [q.subject || 'No subject', secs(q.time), q.correct !== null && 'answer ' + LET[q.correct]].filter(Boolean).join(', '))), !ready(q) ? h('span', { class: 'tag badt' }, 'Needs ' + missing(q)) : q.check ? h('span', { class: 'tag amb' }, 'Check') : null)),
+      openQ === q.id && editor(q, i, Q.length, move))))),
+    h('div', { class: 'rowb' }, h('button', { class: 'btn main', onclick: () => { const q = blank(); Q.push(q); openQ = q.id; touch(); requestAnimationFrame(() => { const t = document.querySelector('li.open textarea'); if (t) { t.focus(); t.scrollIntoView({ block: 'center' }); } }); } }, 'Add a question'), h('button', { class: 'btn', onclick: () => { imp = imp ? null : { text: '', found: [] }; render(); } }, imp ? 'Close paste box' : 'Paste many questions')), imp && importer());
+}
+function editor(q, i, n, move) {
+  const nf = (k, label, max) => h('label', {}, label, h('input', { type: 'number', min: 0, max, step: k === 'time' ? 1 : 'any', value: q[k], oninput: (e) => { q[k] = Number(e.target.value) || 0; touch(); } }));
+  return h('div', { class: 'ebody' }, h('div', { class: 'eform' },
+    q.check && h('div', { class: 'note rowb' }, h('span', { class: 'grow' }, q.check), h('button', { class: 'btn', onclick: () => { q.check = ''; touch(); } }, 'It is fine now')),
+    h('div', { class: 'rowb' }, h('label', { class: 'grow' }, 'Subject', nSelect(q.subject, 'Not set', (v) => { q.subject = v; touch(); })), i < n - 1 && q.subject && h('button', { class: 'btn', style: 'align-self:end', onclick: () => { for (const x of draft.questions.slice(i + 1)) x.subject = q.subject; toast(q.subject + ' set for this and every question below'); touch(); } }, 'Use for all below')),
+    h('label', {}, 'Question', h('textarea', { rows: 3, value: q.text, onpaste: pasteImg(q, 'image'), oninput: (e) => { q.text = e.target.value; touch(); } })), picField(q, 'image', 'Add a picture (or paste a screenshot above)'),
+    h('fieldset', {}, h('legend', {}, 'Options. Tap the letter of the correct one.'), q.options.map((o, k) => h('div', { class: 'eopt' }, h('button', { class: 'bub' + (q.correct === k ? ' fill ok' : ''), 'aria-label': 'Mark ' + LET[k] + ' as correct', 'aria-pressed': String(q.correct === k), onclick: () => { q.correct = k; touch(); } }, LET[k]), h('input', { 'aria-label': 'Option ' + LET[k], value: o, oninput: (e) => { q.options[k] = e.target.value; touch(); } }), q.options.length > 2 && h('button', { class: 'btn plainb', 'aria-label': 'Remove option ' + LET[k], onclick: () => { q.options.splice(k, 1); q.correct = q.correct === k ? null : q.correct > k ? q.correct - 1 : q.correct; touch(); } }, 'Remove'))),
+      q.options.length < 6 && h('button', { class: 'btn plainb', onclick: () => { q.options.push(''); touch(); } }, 'Add option')),
+    h('div', { class: 'nums' }, nf('time', 'Seconds (0 = no limit)', 3600), nf('marks', 'Marks if right', 100), nf('neg', 'Marks cut if wrong', 100)),
+    h('label', {}, 'Solution', h('textarea', { rows: 3, value: q.solution, onpaste: pasteImg(q, 'solutionImage'), oninput: (e) => { q.solution = e.target.value; touch(); } })), picField(q, 'solutionImage', 'Add a solution picture'),
+    h('div', { class: 'rowb' }, i > 0 && h('button', { class: 'btn', onclick: () => move(i, -1) }, 'Move up'), i < n - 1 && h('button', { class: 'btn', onclick: () => move(i, 1) }, 'Move down'), h('button', { class: 'btn', onclick: () => { const c = { ...JSON.parse(JSON.stringify(q)), id: blank().id }; draft.questions.splice(i + 1, 0, c); openQ = c.id; touch(); } }, 'Duplicate'), sure('dq' + q.id, 'Delete question', 'Delete it?', () => { draft.questions.splice(draft.questions.indexOf(q), 1); touch(); }))),
+    h('div', { class: 'eprev' }, h('p', { class: 'small' }, 'How students see it. Write maths between dollar signs, like $x^2 + \\frac{1}{x}$'), rich(q.text, 'qtext'), pic(q.image), h('div', { class: 'opts' }, q.options.map((o, k) => h('div', { class: 'opt' + (q.correct === k ? ' right' : '') }, h('span', { class: 'bub' }, LET[k]), rich(o, 'otext')))), (q.solution || q.solutionImage) && h('div', { class: 'sol' }, h('h3', {}, 'Solution'), rich(q.solution), pic(q.solutionImage))));
+}
+function importer() {
+  const f = imp.found, bad = f.filter((q) => q.correct === null).length;
+  return h('div', { class: 'panel', key: 'imp' }, h('label', {}, 'Paste your questions', h('textarea', { rows: 12, class: 'mono', value: imp.text, placeholder: '1. What is the capital of India?\nA) Mumbai\nB) New Delhi\nC) Kolkata\nD) Chennai\nAnswer: B\nSolution: New Delhi has been the capital since 1931.\nSubject: History\n\n2. Next question…', oninput: (e) => { imp.text = e.target.value; imp.found = parseQuestions(imp.text, { ...bank.conf.defaults, subjects: bank.conf.subjects }); render(); } })),
+    h('p', { class: 'small' }, 'Answer, Solution, Subject and Time lines are optional.'),
+    h('div', { class: 'rowb' }, h('button', { class: 'btn main', disabled: !f.length, onclick: () => { draft.questions.push(...f.map(({ num, ...q }) => ({ ...q, id: blank().id }))); imp = null; touch(); toast(f.length + (f.length === 1 ? ' question added' : ' questions added')); } }, f.length ? 'Add ' + f.length + (f.length === 1 ? ' question' : ' questions') : 'Nothing found yet'), f.length > 0 && bad > 0 && h('span', { class: 'warn' }, bad + ' have no answer marked. You can mark them after adding.')));
+}
+
+/* ---------- results ---------- */
+function subjectSummary(qs) {
+  const m = new Map();
+  for (const r of qs) { const k = r.q.subject || 'Other', x = m.get(k) || { name: k, n: 0, right: 0, all: 0 }; x.n++; x.right += r.counts[r.q.correct]; x.all += r.counts.reduce((a, b) => a + b, 0); m.set(k, x); }
+  return [...m.values()].map((x) => ({ ...x, acc: x.all ? Math.round((x.right / x.all) * 100) : 0 })).sort((a, b) => a.acc - b.acc);
+}
+function resultsPage(id) {
+  if (!rep || rep.want !== id) { rep = { want: id }; fetch('/api/report/' + encodeURIComponent(id)).then(async (r) => { const b = await r.json(); rep = r.ok ? { want: id, ...b } : { want: id, error: b.error }; render(); }).catch(() => { rep = { want: id, error: 'Could not load results. Reload the page.' }; render(); }); }
+  if (rep.error) return h('main', { class: 'page' }, h('p', { class: 'warn' }, rep.error));
+  if (!rep.board) return h('main', { class: 'page' }, h('p', {}, 'Loading results…'));
+  return h('main', { class: 'page', key: 'res' }, h('p', { class: 'small' }, h('a', { href: '#/class/' + id }, 'Open the control room')), h('div', { class: 'chead' }, h('h1', {}, rep.title + ' results'), h('a', { class: 'btn main', href: '/api/report/' + id + '.csv', download: true }, 'Download for Excel')),
+    !rep.questions.length ? h('p', { class: 'empty' }, 'No answers have been shown yet. A question counts once you show its answer.') : [
+      h('div', { class: 'scroll' }, h('table', { class: 'board' }, h('thead', {}, h('tr', {}, ['Rank', 'Name', 'Email', 'Score', 'Right', 'Wrong', 'Not answered'].map((x, i) => h('th', { class: i > 2 ? 'n' : '' }, x)))), h('tbody', {}, rep.board.map((x) => h('tr', {}, h('td', {}, x.rank), h('td', {}, /^[gt]/.test(x.id) ? h('a', { href: '#/student/' + x.id }, x.name) : x.name), h('td', {}, x.roll), [x.score, x.right, x.wrong, x.skipped].map((v) => h('td', { class: 'n' }, v))))))),
+      h('h2', {}, 'How the class did in each subject'), h('div', { class: 'subs' }, subjectSummary(rep.questions).map((s) => h('div', { class: 'sub', key: s.name }, h('b', {}, s.name), h('div', { class: 'meter' }, h('i', { style: 'width:' + s.acc + '%' })), h('span', { class: 'pc' }, s.acc + '%'), h('span', { class: 'small det' }, s.n + (s.n === 1 ? ' question' : ' questions'))))),
+      h('h2', {}, 'Question by question'), rep.questions.map((r, i) => { const t = r.counts.reduce((a, b) => a + b, 0); return h('div', { class: 'rq' }, h('p', { class: 'small' }, 'Question ' + (i + 1) + ', ' + t + ' answered' + (r.avg != null ? ', ' + (r.avg / 1000).toFixed(1) + ' s on average' : '')), rich(r.q.text), pic(r.q.image), h('div', { class: 'opts bars' }, r.q.options.map((o, k) => { const p = t ? Math.round((r.counts[k] / t) * 100) : 0; return h('div', { class: 'opt' + (k === r.q.correct ? ' right' : ''), style: '--p:' + p + '%' }, h('span', { class: 'bub' }, LET[k]), rich(o, 'otext'), h('span', { class: 'share' }, r.counts[k] + ' (' + p + '%)')); }))); })]);
+}
+
+/* ---------- students ---------- */
+const load = (url, fn) => fetch(url).then(async (r) => { const b = await r.json(); if (!r.ok) throw new Error(b.error); fn(b); render(); }).catch((e) => { fn({ error: e.message === 'Failed to fetch' ? 'No connection. Reload the page.' : e.message }); render(); });
+function studentsPage() {
+  if (!studs) { studs = { wait: true }; load('/api/students', (b) => { studs = b; }); }
+  if (studs.error) return h('main', { class: 'page' }, h('p', { class: 'warn' }, studs.error));
+  const rows = (studs.students || []).filter((x) => !findU || (x.name + ' ' + x.email + ' ' + x.phone).toLowerCase().includes(findU)).sort((a, b) => (sortS === 'name' ? a.name.localeCompare(b.name) : (b[sortS] == null ? -1 : b[sortS]) - (a[sortS] == null ? -1 : a[sortS])));
+  const th = (k, t, n) => h('th', { class: n ? 'n' : '' }, h('button', { class: 'thb' + (sortS === k ? ' on' : ''), onclick: () => { sortS = k; render(); } }, t));
+  return h('main', { class: 'page', key: 'studs' }, h('div', { class: 'chead' }, h('h1', {}, 'Students'), h('a', { class: 'btn', href: '/api/students.csv', download: true }, 'Download for Excel')),
+    studs.wait ? h('p', { class: 'small' }, 'Loading…') : !studs.students.length ? h('div', { class: 'blank' }, h('h2', {}, 'No students yet'), h('p', {}, 'Everyone who signs in on the student portal is saved here, with their results.')) : [
+      h('input', { type: 'search', class: 'find', placeholder: 'Find by name, email or phone', 'aria-label': 'Find a student', oninput: (e) => { findU = e.target.value.toLowerCase(); render(); } }),
+      h('p', { class: 'small' }, rows.length + ' of ' + studs.students.length + ' students'),
+      h('div', { class: 'scroll' }, h('table', { class: 'board' }, h('thead', {}, h('tr', {}, th('name', 'Name'), h('th', {}, 'Phone'), th('classes', 'Classes', 1), th('attempted', 'Attempted', 1), th('accuracy', 'Accuracy', 1), th('score', 'Score', 1), h('th', {}, 'Weakest subject'), th('lastSeen', 'Last seen'))),
+        h('tbody', {}, rows.slice(0, 500).map((x) => h('tr', { key: x.id }, h('td', {}, h('a', { href: '#/student/' + x.id, class: 'ttl' }, x.name), x.blocked && h('span', { class: 'tag badt' }, 'Blocked'), h('span', { class: 'small blk' }, x.email)), h('td', {}, x.phone), h('td', { class: 'n' }, x.classes), h('td', { class: 'n' }, x.attempted), h('td', { class: 'n' }, x.accuracy == null ? '' : x.accuracy + '%'), h('td', { class: 'n' }, x.score), h('td', {}, x.weak), h('td', {}, day(x.lastSeen))))))), rows.length > 500 && h('p', { class: 'small' }, 'Showing the first 500. Search to find others.')]);
+}
+function studentPage(id) {
+  if (!stud || stud.want !== id) { stud = { want: id }; load('/api/students/' + encodeURIComponent(id), (b) => { stud = { want: id, ...b }; }); }
+  if (stud.error) return h('main', { class: 'page' }, h('p', { class: 'warn' }, stud.error));
+  if (!stud.me) return h('main', { class: 'page' }, h('p', { class: 'small' }, 'Loading…'));
+  const u = stud.me;
+  return h('main', { class: 'page', key: 'st' + id }, h('p', { class: 'small' }, h('a', { href: '#/students' }, 'All students')),
+    h('div', { class: 'chead' }, avatar(u), h('div', { class: 'grow' }, h('h1', {}, u.name), h('span', { class: 'small' }, [u.email, u.phone, u.year && 'attempt ' + u.year, 'joined ' + day(u.createdAt)].filter(Boolean).join(', '))),
+      h('button', { class: 'btn', onclick: async () => { if ((await act('blockUser', { student: id, on: !u.blocked })) !== undefined) { u.blocked = !u.blocked; toast(u.blocked ? u.name + ' can no longer sign in' : u.name + ' can sign in again'); render(); } } }, u.blocked ? 'Unblock' : 'Block'),
+      sure('du' + id, 'Delete student', 'Erase for good?', async () => { if ((await act('deleteUser', { student: id })) !== undefined) { studs = null; location.hash = '#/students'; } })),
+    u.blocked && h('p', { class: 'note' }, 'This student is blocked and cannot sign in or join classes.'), analysisView(stud, false));
+}
+
+/* ---------- settings ---------- */
+function settingsPage() {
+  const c = bank.conf, on = c.clientId || c.envClientId;
+  const saveC = (conf, msg) => async (e) => { e.preventDefault(); const v = conf(new FormData(e.target)); if ((await act('saveConf', { conf: v })) !== undefined) toast(msg); };
+  return h('main', { class: 'page slim', key: 'settings' }, h('h1', {}, 'Settings'),
+    h('section', {}, h('div', { class: 'chead' }, h('h2', {}, 'Google sign-in'), h('span', { class: 'tag ' + (on ? 'good' : 'amb') }, on ? 'On' : 'Not set up')),
+      h('p', {}, on ? 'Students sign in with their Google account.' : 'Until this is set up, students can enter any name and email, so anyone could pose as someone else. Set it up before your first real class.'),
+      h('p', { class: 'small' }, 'In Google Cloud, use this exact address as the “Authorised JavaScript origin”:'), h('div', { class: 'rowb' }, h('code', {}, location.origin), h('button', { class: 'btn', onclick: () => copy(location.origin, 'Address copied') }, 'Copy')),
+      h('form', { onsubmit: saveC((f) => ({ clientId: f.get('clientId') }), 'Google sign-in saved') }, h('label', {}, 'Google client ID', h('input', { name: 'clientId', value: c.clientId, autocomplete: 'off', placeholder: '1234567890-abc.apps.googleusercontent.com' })), h('button', { class: 'btn main' }, 'Save client ID'))),
+    h('section', {}, h('h2', {}, 'Subjects'), h('p', { class: 'small' }, 'One on each line. Student analysis is grouped by these.'), h('form', { onsubmit: saveC((f) => ({ subjects: f.get('subjects').split('\n') }), 'Subjects saved') }, h('textarea', { name: 'subjects', rows: 10, 'aria-label': 'Subjects', value: c.subjects.join('\n') }), h('button', { class: 'btn main' }, 'Save subjects'))),
+    h('section', {}, h('h2', {}, 'Marks and time for new questions'), h('p', { class: 'small' }, 'Used when you upload a PDF. The Prelims pattern is 2 marks with 0.66 cut for a wrong answer.'), h('form', { onsubmit: saveC((f) => ({ defaults: { time: f.get('time'), marks: f.get('marks'), neg: f.get('neg') } }), 'Saved') }, h('div', { class: 'nums' }, [['time', 'Seconds'], ['marks', 'Marks if right'], ['neg', 'Marks cut if wrong']].map(([k, t]) => h('label', {}, t, h('input', { type: 'number', name: k, min: 0, step: 'any', required: true, value: c.defaults[k] })))), h('button', { class: 'btn main' }, 'Save'))),
+    h('section', {}, h('h2', {}, 'Backup'), h('p', {}, 'One file with every test, class, result and student. It holds personal details, so keep it private.'), h('div', { class: 'rowb' }, h('a', { class: 'btn', href: '/api/backup', download: true }, 'Download backup'), h('label', { class: 'btn' }, 'Restore from a file', h('input', { type: 'file', accept: '.json', class: 'hide', onchange: async (e) => { const f = e.target.files[0]; e.target.value = ''; if (!f) return; const r = await fetch('/api/restore', { method: 'POST', body: f }), b = await r.json(); r.ok ? toast('Restored ' + b.sets + ' tests and ' + b.sessions + ' classes') : toast(b.error, true); } })))));
+}
