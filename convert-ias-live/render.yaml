@@ -3,6 +3,7 @@ services:
   - type: web
     name: convert-ias-live
     runtime: node
+    rootDir: convert-ias-live
     region: singapore    # closest to India; cannot be changed later
     buildCommand: npm install
     startCommand: npm start
