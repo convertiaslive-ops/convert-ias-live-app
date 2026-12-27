@@ -1,0 +1,175 @@
+'use strict';
+// Small shared toolkit: element builder, in-place redraw, maths text, live connection, timer ticks.
+const LET = 'ABCDEF';
+
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  el._on = [];
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) { el[k] = v; el._on.push(k); }
+    else if (k === 'value' || k === 'checked') el['_' + k] = v;
+    else if (k === 'raw') el._raw = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat(9)) if (kid != null && kid !== false && kid !== '') el.append(kid.nodeType ? kid : String(kid));
+  if ('_value' in el) el.value = el._value;
+  if ('_checked' in el) el.checked = el._checked;
+  return el;
+}
+// Redraw without replacing elements, so a click or half-typed text is never lost
+// when answers stream in.
+function morph(a, b) {
+  if (a.nodeType !== b.nodeType || a.nodeName !== b.nodeName || (a.nodeType === 1 && (a.getAttribute('key') !== b.getAttribute('key') || a._raw !== b._raw))) { a.replaceWith(b); return; }
+  if (a.nodeType !== 1) { if (a.data !== b.data) a.data = b.data; return; }
+  for (const { name } of [...a.attributes]) if (!b.hasAttribute(name) && !(a.nodeName === 'DETAILS' && name === 'open')) a.removeAttribute(name);
+  for (const { name, value } of [...b.attributes]) if (a.getAttribute(name) !== value) a.setAttribute(name, value);
+  for (const k of a._on || []) if (!(b._on || []).includes(k)) a[k] = null;
+  for (const k of b._on || []) a[k] = b[k];
+  a._on = b._on;
+  if (a._raw === undefined) {
+    const A = [...a.childNodes], B = [...b.childNodes];
+    for (let i = 0; i < B.length; i++) if (A[i]) morph(A[i], B[i]); else a.append(B[i]);
+    for (let i = B.length; i < A.length; i++) A[i].remove();
+  }
+  if ('_value' in b && document.activeElement !== a && (a._value !== b._value || a.nodeName === 'SELECT')) a.value = b._value;
+  if ('_value' in b) a._value = b._value;
+  if ('_checked' in b) a.checked = b._checked;
+}
+function draw(root, ...kids) {
+  const next = root.cloneNode(false);
+  next.append(...kids.flat(9).filter(Boolean));
+  morph(root, next);
+  clock.tick();
+}
+
+// Plain text with $maths$ and $$display maths$$. Text is never treated as HTML.
+function rich(text, cls) {
+  text = text || '';
+  const el = h('div', { class: 'rich ' + (cls || ''), raw: text });
+  const re = /\$\$([\s\S]+?)\$\$|\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g;
+  let i = 0, m;
+  while ((m = re.exec(text))) {
+    el.append(text.slice(i, m.index).replace(m[1] ? /\n$/ : /^$/, ''));
+    const s = document.createElement('span');
+    try { katex.render(m[1] || m[2], s, { displayMode: !!m[1], throwOnError: false, trust: false, maxSize: 20, maxExpand: 200 }); } catch { s.textContent = m[0]; }
+    el.append(s); i = re.lastIndex;
+    if (m[1] && text[i] === '\n') i++;
+  }
+  el.append(text.slice(i));
+  return el;
+}
+const pic = (url, alt) => (url ? h('img', { class: 'qimg', src: url, alt: alt || 'Picture for this question' }) : null);
+
+function toast(msg, bad) {
+  let t = document.getElementById('toast');
+  if (!t) document.body.append((t = h('div', { id: 'toast', role: 'status' })));
+  t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
+  clearTimeout(t._t); t._t = setTimeout(() => { t.className = ''; }, 4200);
+}
+
+// Reconnecting live connection
+function connect(role, on) {
+  let ws, wait = 700, last = Date.now(), dead = false, rid = 0;
+  const pend = new Map();
+  const api = {
+    get up() { return !!ws && ws.readyState === 1; },
+    send(m) { if (!api.up) return false; ws.send(JSON.stringify(m)); return true; },
+    call(op, m) {
+      return new Promise((ok, no) => {
+        const id = ++rid;
+        if (!api.send({ ...m, op, rid: id })) return no(new Error('Not connected. Trying to reconnect…'));
+        pend.set(id, { ok, no });
+      });
+    },
+    stop() { dead = true; if (ws) ws.close(); },
+  };
+  const open = () => {
+    ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws' + (role ? '?role=' + role : ''));
+    const mine = ws;
+    ws.onopen = () => { wait = 700; last = Date.now(); on.up && on.up(); };
+    ws.onmessage = (e) => {
+      last = Date.now();
+      const m = JSON.parse(e.data);
+      if (m.t === 'hb') return;
+      if (m.t === 'ok' || m.t === 'fail') { const p = pend.get(m.rid); pend.delete(m.rid); if (p) m.t === 'ok' ? p.ok(m.data) : p.no(new Error(m.msg)); return; }
+      on.msg(m);
+    };
+    ws.onclose = () => {
+      if (mine !== ws) return;
+      for (const p of pend.values()) p.no(new Error('The connection dropped. Check the screen and try again.'));
+      pend.clear();
+      on.down && on.down();
+      if (!dead) setTimeout(open, wait + Math.random() * 500);
+      wait = Math.min(8000, wait * 1.7);
+    };
+  };
+  open();
+  setInterval(() => { if (!api.up) return; if (Date.now() - last > 45000) ws.close(); else api.send({ t: 'hb' }); }, 15000);
+  return api;
+}
+
+// Timer. The server sends time left; each screen counts down from when it heard.
+const clock = {
+  end: null, left: null, total: null, on: false,
+  set(r) {
+    this.on = !!r && (r.status === 'open' || r.status === 'paused') && r.remaining != null;
+    this.total = r ? r.duration : null;
+    this.end = r && r.status === 'open' && r.remaining != null ? performance.now() + r.remaining : null;
+    this.left = r ? r.remaining : null;
+    this.tick();
+  },
+  ms() { return this.end != null ? Math.max(0, this.end - performance.now()) : this.left; },
+  tick() {
+    const ms = this.ms();
+    for (const el of document.querySelectorAll('[data-clock]')) {
+      const s = ms == null ? null : Math.ceil(ms / 1000);
+      const txt = !this.on || s == null ? '' : s < 60 ? String(s) : Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+      if (el.textContent !== txt) el.textContent = txt;
+    }
+    for (const el of document.querySelectorAll('.tbar')) { const f = this.on && this.total ? Math.min(1, ms / this.total) : 0; el.firstChild.style.width = f * 100 + '%'; el.classList.toggle('low', this.on && ms <= 10000); }
+    const f = this.on && this.total ? Math.min(1, ms / this.total) : 0;
+    for (const el of document.querySelectorAll('.ring')) {
+      el.classList.toggle('off', !this.on || ms == null);
+      el.classList.toggle('low', this.on && ms <= 10000);
+      const [, arc, tip] = el.firstChild.children;
+      arc.style.strokeDashoffset = 100 - f * 100; tip.style.transform = 'rotate(' + f * 360 + 'deg)';
+    }
+  },
+};
+setInterval(() => clock.tick(), 100);
+// The countdown is the ring and arrow from the logo, unwinding as time runs out.
+function ring(cls) {
+  const el = h('div', { class: 'ring off ' + (cls || ''), role: 'timer', raw: 'ring' });
+  el.innerHTML = '<svg viewBox="0 0 100 100" aria-hidden="true"><circle class="trk" cx="50" cy="50" r="40"/><circle class="arc" cx="50" cy="50" r="40" pathLength="100"/><g class="tip"><path d="M50 -4 L69 10 L50 24 Z"/></g></svg><span data-clock></span>';
+  return el;
+}
+const LOGO = (cls) => h('img', { src: '/logo.png', alt: 'Convert IAS', class: 'logo ' + (cls || ''), width: 465, height: 118 });
+const brand = (href) => h(href ? 'a' : 'div', { class: 'brand', href }, LOGO(), h('span', { class: 'prod' }, h('b', {}, 'LIVE'), ' Solving'));
+const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} } };
+const boardTable = (rows, meName) => h('table', { class: 'board' }, h('thead', {}, h('tr', {}, h('th', {}, 'Rank'), h('th', {}, 'Name'), h('th', { class: 'n' }, 'Right'), h('th', { class: 'n' }, 'Score'))),
+  h('tbody', {}, rows.map((r) => h('tr', { class: r.rank <= 3 ? 'lead' : '' }, h('td', {}, r.rank), h('td', {}, r.name), h('td', { class: 'n' }, r.right), h('td', { class: 'n' }, r.score)))));
+
+const avatar = (u) => (u.photo ? h('img', { class: 'av', src: u.photo, alt: '', referrerpolicy: 'no-referrer' }) : h('span', { class: 'av', 'aria-hidden': 'true' }, (u.name || '?')[0].toUpperCase()));
+const day = (t) => new Date(t).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
+const when = (t) => new Date(t).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+// Analysis, shared by the student's page and the admin's view of a student
+function analysisView(a, mine) {
+  const t = a.total;
+  if (!t.asked) return h('div', { class: 'qc' }, h('h2', {}, 'Nothing to analyse yet'), h('p', {}, mine ? 'Take a daily test or join a live class. Your subject-wise accuracy will build up here.' : 'This student has not finished a test or class yet.'));
+  const fig = (v, l, s) => h('div', { class: 'fig' }, h('b', {}, v), h('span', {}, l), s && h('span', { class: 'small' }, s));
+  const meter = (name, pc, label, det) => h('div', { class: 'sub', key: name }, h('b', {}, name), h('div', { class: 'meter', role: 'img', 'aria-label': name + ' ' + label }, h('i', { style: 'width:' + (pc || 0) + '%' })), h('span', { class: 'pc' }, label), det && h('span', { class: 'small det' }, det));
+  const enough = a.subjects.filter((s) => s.attempted >= 5 && s.name !== 'Other').sort((x, y) => y.accuracy - x.accuracy), hi = enough[0], lo = enough[enough.length - 1], they = mine ? 'you' : 'they';
+  const tr = a.classes.filter((c) => c.accuracy != null).slice(0, 12).reverse(), w = a.why, C = a.conf || {}, cf = [['sure', 'Sure'], ['unsure', 'Unsure'], ['guess', 'Guess']].filter(([k]) => C[k]);
+  const sg = (n) => (n > 0 ? '+' : n < 0 ? '−' : '') + Math.abs(n);
+  return h('div', { class: 'ana' },
+    h('div', { class: 'figs' }, fig(t.accuracy == null ? 'None' : t.accuracy + '%', 'Accuracy', t.right + ' right of ' + t.attempted + ' attempted'), fig(t.score, 'Score', 'out of ' + t.max), fig(t.attempted, 'Attempted', t.skipped + ' left blank'), fig(t.avgMs == null ? 'None' : (t.avgMs / 1000).toFixed(0) + ' s', 'Average time', a.pace && a.pace.timed ? a.pace.slow + ' took longer than recommended' : 'per answer')),
+    hi && lo && hi !== lo && h('p', { class: 'tipline' }, 'Strongest in ', h('b', {}, hi.name), ' (' + hi.accuracy + '%). Needs the most work in ', h('b', {}, lo.name), ' (' + lo.accuracy + '%).'),
+    h('section', { class: 'qc' }, h('h2', {}, 'Subject by subject'), h('p', { class: 'hint' }, 'Accuracy counts only the questions ' + they + ' attempted.'), h('div', { class: 'subs' }, a.subjects.map((s) => meter(s.name, s.accuracy, s.accuracy == null ? 'None' : s.accuracy + '%', s.right + ' right, ' + s.wrong + ' wrong, ' + s.skipped + ' blank. Score ' + s.score + ' of ' + s.max)))),
+    w && h('section', { class: 'qc' }, h('h2', {}, 'Why you miss questions'), !w.list.length ? h('p', {}, 'After a solution, choose why you missed the question. The reasons add up here, so you can see what to fix first.') : [h('p', {}, 'Your most common reason is ', h('b', {}, w.list[0].name.toLowerCase()), w.list[0].subs.length ? ', mostly in ' + w.list[0].subs[0][0] + '.' : '.'), h('div', { class: 'subs' }, w.list.map((y) => meter(y.name, (y.n / w.list.reduce((n, x) => n + x.n, 0)) * 100, String(y.n), (y.lost ? y.lost + ' marks lost. ' : '') + y.subs.map(([s, n]) => s + ' ' + n).join(', '))))],
+      w.wrong > w.logged && h('p', { class: 'hint' }, (w.wrong - w.logged) + ' of your ' + w.wrong + ' wrong answers have no reason yet. ', h('a', { href: '/mistakes', 'data-nav': true }, 'Add them in your notebook'))),
+    cf.length > 0 && h('section', { class: 'qc' }, h('h2', {}, 'How well ' + they + ' judge ' + (mine ? 'yourself' : 'themselves')), h('div', { class: 'subs' }, cf.map(([k, n]) => { const c = C[k], pc = Math.round((c.right / (c.right + c.wrong)) * 100); return meter(n, pc, pc + '%', c.right + ' right, ' + c.wrong + ' wrong. ' + sg(c.marks) + ' marks'); })),
+      C.guess && h('p', {}, C.guess.marks > 0 ? 'Guessing gained ' + C.guess.marks + ' marks.' : C.guess.marks < 0 ? 'Guessing cost ' + Math.abs(C.guess.marks) + ' marks.' : 'Guessing made no difference to the marks.'), C.sure && C.sure.wrong > 0 && h('p', {}, C.sure.wrong + (C.sure.wrong === 1 ? ' answer was' : ' answers were') + ' sure but wrong. Revise those first.')),
+    tr.length > 1 && h('section', { class: 'qc' }, h('h2', {}, 'Accuracy over time'), h('div', { class: 'trend' }, tr.map((c) => h('div', { class: 'col', key: c.src + c.id, title: c.title + ': ' + c.accuracy + '%' }, h('b', {}, c.accuracy + '%'), h('i', { style: 'height:' + Math.max(2, c.accuracy * 1.3) + 'px' }), h('span', { class: 'small' }, new Date(c.at).toLocaleDateString([], { day: 'numeric', month: 'short' })))))),
+    h('section', { class: 'qc' }, h('h2', {}, 'Tests and classes'), h('ul', { class: 'list' }, a.classes.map((c) => h('li', { key: c.src + c.id }, h('div', { class: 'grow' }, h('span', { class: 'ttl' }, c.title), h('span', { class: 'small' }, (c.src === 'live' ? 'LIVE Solving, ' : 'Daily test, ') + day(c.at) + '. ' + c.right + ' right, ' + c.wrong + ' wrong, ' + c.skipped + ' blank.' + (c.of ? ' Average ' + c.avg + '.' : ''))), h('div', { class: 'scr' }, h('b', {}, c.score), h('span', { class: 'small' }, 'of ' + c.max + (c.rank ? ', rank ' + c.rank + ' of ' + c.of : ''))), mine && c.ended && h('a', { class: 'btn', href: (c.src === 'live' ? '/review/' : '/test/') + c.id, 'data-nav': true }, 'Review'))))));
+}
