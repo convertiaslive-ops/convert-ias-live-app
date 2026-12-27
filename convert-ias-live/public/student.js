@@ -56,7 +56,7 @@ function signIn() {
       inApp && h('p', { class: 'warn' }, 'Google does not allow sign-in inside this app. Open the menu (⋮) and choose “Open in Chrome” or “Open in browser”.'),
       cfg && cfg.clientId ? h('div', { class: 'gbtn', raw: 'g' }) : cfg && h('form', { onsubmit: practice }, h('p', { class: 'note' }, 'Practice mode. Google sign-in has not been set up yet.'), h('label', {}, 'Your name', h('input', { name: 'name', required: true, maxlength: 60, autocomplete: 'name' })), h('label', {}, 'Email', h('input', { name: 'email', type: 'email', required: true, autocomplete: 'email' })), h('button', { class: 'btn main', disabled: busy }, 'Continue')),
       busy && h('p', { role: 'status' }, 'Signing you in…'), err && h('p', { class: 'warn', role: 'alert' }, err),
-      h('p', { class: 'small' }, 'Your teacher can see your name, email and results. We use them only to run your classes and show your progress.')));
+      h('p', { class: 'small' }, 'Your teacher can see your name, email and results. We use them only to run your classes and show your progress. ', h('a', { href: '/privacy.html' }, 'Privacy policy'))));
 }
 async function practice(e) { e.preventDefault(); const f = new FormData(e.target); busy = true; err = ''; render(); try { await post('/api/auth/practice', { name: f.get('name'), email: f.get('email') }); await load(); } catch (x) { err = x.message; } busy = false; render(); }
 async function saveProfile(e) {
