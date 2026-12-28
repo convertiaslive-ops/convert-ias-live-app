@@ -5,8 +5,7 @@
   "description": "Convert IAS LIVE Solving",
   "main": "server.js",
   "scripts": {
-      "start": "cd 'convert-ias-live 2' && exec node server.js",
-    "test": "node --test test/class.test.js"
+      "start": "cd 'prelims-arena-update/convert-ias-live 2' && exec node server.js",    "test": "node --test test/class.test.js"
   },
   "engines": {
     "node": ">=18"
